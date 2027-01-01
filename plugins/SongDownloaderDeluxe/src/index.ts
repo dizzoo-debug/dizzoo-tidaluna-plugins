@@ -11,18 +11,22 @@ import {
 	markTrackAvailable,
 	markTrackUnavailable,
 	rememberDownloadedTrack,
+	rememberAlbumTracks,
 	reindexFromLibrary,
 	trackIdsForPath,
 } from "./downloadIndex";
 import { logDownload, type DownloadLogEntry } from "./downloadLog";
 import { atmosAvailable, getAtmosPlaybackInfo, hasAtmosLogin } from "./atmos";
+import { clearAtmosSignInExpired, isAtmosSignInError, isAtmosSignInExpired, markAtmosSignInExpired } from "./atmosStatus";
 import { safeDownload, safeDownloadProgress } from "./download.native";
 import {
 	albumExtrasPresent,
 	audioFileExists,
 	fileExists,
+	freeDiskBytes,
 	quarantineFolderFor,
 	quarantineTrack,
+	readLibraryReport,
 	replaceWithQuarantine,
 	saveCoverArt,
 	saveTextFileNextToAudio,
@@ -41,7 +45,7 @@ import {
 	type ArchiveTagValues,
 	type TagValues,
 } from "./helpers";
-import { addFolderVariants, formatVariantSuffix, technicalVariants } from "./archiveLayout";
+import { addFolderVariants, formatVariantSuffix, hasEastAsianCharacters, shortenFeaturedInFileName, technicalVariants } from "./archiveLayout";
 import { settings } from "./Settings";
 
 import styles from "file://downloadButton.css?minify";
@@ -79,7 +83,47 @@ const isFavoriteTrack = (trackId: redux.ItemId) =>
 const isFavoriteAlbum = (albumId: redux.ItemId) =>
 	otherDeviceAlbums.has(String(albumId)) || redux.store.getState().favorites.albums.some((favoriteId) => String(favoriteId) === String(albumId));
 const deferredRetryCounts = new Map<string, number>();
-let autoDownloadQueue = Promise.resolve();
+/**
+ * The track queue: one job at a time, always the most urgent one waiting. 0 = just favorited by the user,
+ * 1 = a download the startup scan found missing, 2 = a re-check of a track TIDAL could not load before.
+ * A job that has not finished after 15 minutes no longer holds the queue (seen 2026-11-14: the queue sat
+ * for minutes on one track while TIDAL did not answer); it carries on by itself.
+ */
+type TrackJob = { priority: number; run: () => Promise<unknown> };
+const trackJobs: TrackJob[] = [];
+let trackQueueBusy = false;
+const jobWatchdogMs = 15 * 60_000;
+const enqueueTrackJob = (priority: number, run: () => Promise<unknown>) => {
+	trackJobs.push({ priority, run });
+	void pumpTrackJobs();
+};
+const pumpTrackJobs = async () => {
+	if (trackQueueBusy) return;
+	trackQueueBusy = true;
+	try {
+		while (trackJobs.length > 0) {
+			let next = 0;
+			for (let i = 1; i < trackJobs.length; i++) if (trackJobs[i].priority < trackJobs[next].priority) next = i;
+			const [job] = trackJobs.splice(next, 1);
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			await Promise.race([
+				job.run().catch(() => undefined),
+				new Promise((resolve) => (timer = setTimeout(resolve, jobWatchdogMs))),
+			]).finally(() => clearTimeout(timer));
+		}
+	} finally {
+		trackQueueBusy = false;
+	}
+};
+
+/** A TIDAL or app call that never answers must not hold the queue. */
+const withTimeout = <T>(promise: Promise<T>, ms: number, what: string): Promise<T> => {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	return Promise.race([
+		promise,
+		new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error(`${what} timed out after ${ms / 1000} s`)), ms))),
+	]).finally(() => clearTimeout(timer));
+};
 let autoAlbumQueue = Promise.resolve();
 
 const deferredRetryDelays = [15 * 60_000, 30 * 60_000, 60 * 60_000];
@@ -91,6 +135,10 @@ const reindexOnStartup = () =>
 	(startupReindex ??= (async () => {
 		const root = settings.defaultPath;
 		if (root === undefined || !(settings.autoDownloadFavorites || settings.autoDownloadAlbums)) return;
+		// Luna can load the plugin two or three times within seconds after an update (seen 2026-11-14: three
+		// full library scans at once). Only the copy still current after a short wait reads the disk.
+		await new Promise((resolve) => setTimeout(resolve, 5000));
+		if (superseded()) return;
 		try {
 			const result = await reindexFromLibrary(root);
 			trace.log(`Library re-indexed on startup: ${Object.keys(result.entries).length} track(s) from ${result.scanned} file(s).`);
@@ -130,7 +178,7 @@ const queueAlbumExtras = (trackId: redux.ItemId, audioPath: string | string[]) =
 		await wait(extrasPace);
 		await waitForRateLimit();
 		try {
-			const mediaItem = await MediaItem.fromId(trackId, "track");
+			const mediaItem = await loadTrack(trackId);
 			if (mediaItem === undefined) return;
 			const coverUrl = needCover ? await mediaItem.coverUrl() : undefined;
 			if (coverUrl !== undefined) await saveCoverArt(audioPath, `${present.albumName}.jpg`, coverUrl);
@@ -169,13 +217,67 @@ const isRateLimited = (error: unknown) => /\b429\b|too many requests/i.test(erro
 // Requeuing alone would spin through the queue when TIDAL refuses everything, so a run of 429s across
 // items slows both queues down (30s, 60s, ... up to 5 min between items) until something succeeds.
 let consecutiveRateLimits = 0;
-const rateLimitGap = () => (consecutiveRateLimits < 5 ? 0 : Math.min(300_000, 30_000 * 2 ** Math.floor((consecutiveRateLimits - 5) / 5)));
+// 403 on the audio itself, track after track (seen 2026-11-13 after ~2500 downloads in a day: 465 in a
+// row), is TIDAL refusing the account for now, not a problem with one track. It slows the queues the
+// same way. Counted apart from 429: an album page still loading must not reset it, only a track that
+// actually downloads does.
+let consecutiveForbidden = 0;
+const isForbidden = (error: unknown) => /\b403\b|forbidden/i.test(error instanceof Error ? `${error.message} ${error.cause ?? ""}` : String(error));
+const backoffGap = (count: number) => (count < 5 ? 0 : Math.min(300_000, 30_000 * 2 ** Math.floor((count - 5) / 5)));
+const rateLimitGap = () => Math.max(backoffGap(consecutiveRateLimits), backoffGap(consecutiveForbidden));
 const waitForRateLimit = async () => {
 	const gap = rateLimitGap();
 	if (gap === 0) return;
-	trace.warn(`TIDAL keeps answering 429; pausing downloads for ${gap / 1000}s.`);
+	const answer = backoffGap(consecutiveForbidden) >= backoffGap(consecutiveRateLimits) ? "403 Forbidden" : "429";
+	trace.warn(`TIDAL keeps answering ${answer}; pausing downloads for ${gap / 1000}s.`);
 	await wait(gap);
 };
+/**
+ * A full library disk (seen 2026-11-13: 667 tracks failed in half an hour) pauses the track queue: the
+ * free space is checked once a minute, and the queue goes on once there is room again. After a write
+ * failed for lack of space, it also waits until more space than at that moment is free, so a half-full
+ * disk does not fail every track in turn. Paused below 200 MB free (the user's choice, 2026-11-15).
+ */
+const minFreeBytes = 200 * 1024 ** 2;
+const diskCheckMs = 60_000;
+const isDiskFull = (error: unknown) => /ENOSPC|no space left on device/i.test(String(error));
+let diskFullPending = false;
+let diskPaused = false;
+const noteDiskFull = () => {
+	diskFullPending = true;
+};
+const waitForDiskSpace = async () => {
+	const root = settings.defaultPath;
+	if (root === undefined) return;
+	let neededBytes = minFreeBytes;
+	if (diskFullPending) {
+		const freeAtFailure = await freeDiskBytes(root).catch(() => undefined);
+		if (freeAtFailure !== undefined) neededBytes = Math.max(minFreeBytes, freeAtFailure + 1024 ** 3);
+		diskFullPending = false;
+	}
+	for (;;) {
+		if (superseded()) return;
+		const free = await freeDiskBytes(root).catch(() => undefined);
+		// Unknown free space never blocks downloads.
+		if (free === undefined || free >= neededBytes) break;
+		if (!diskPaused) {
+			diskPaused = true;
+			trace.msg.err(`The library disk has only ${(free / 1024 ** 3).toFixed(1)} GB free: downloads are paused and continue by themselves once there is space (checked every minute).`);
+		}
+		await wait(diskCheckMs);
+	}
+	if (diskPaused) {
+		diskPaused = false;
+		trace.msg.log("There is space on the library disk again: downloads continue.");
+	}
+};
+
+// "No data from TIDAL for a minute" (download.native.ts): the track goes behind the others, up to three rounds;
+// after that it waits for the next start of the plugin or TIDAL.
+const maxStalledRounds = 3;
+const stalledRounds = new Map<string, number>();
+const isStalled = (error: unknown) => /no data from TIDAL for \d+ s/i.test(String(error));
+
 /** Returns true when the item should be retried from the back of the queue. */
 const requeueOnRateLimit = (key: string, error: unknown) => {
 	if (!isRateLimited(error)) return false;
@@ -194,6 +296,8 @@ const noteSuccess = (key: string) => {
 };
 
 const retryableDownloadError = (error: unknown) => {
+	// The app did not hand over a track TIDAL has (see loadTrack): worth the deferred retries.
+	if (error instanceof TrackNotHandedOver) return true;
 	const text = error instanceof Error ? `${error.name} ${error.message} ${error.cause ?? ""}` : String(error);
 	// "terminated" is undici's error when the CDN drops the connection mid-stream.
 	return /\b(?:401|403|408|429|500|502|503|504)\b|forbidden|timed?\s*out|fetch failed|socket|network|terminated|aborted|premature close|other side closed|ECONNRESET|ECONNREFUSED|EPIPE|ETIMEDOUT|EAI_AGAIN|UND_ERR/i.test(text);
@@ -201,11 +305,73 @@ const retryableDownloadError = (error: unknown) => {
 
 const wait = (milliseconds: number) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
+/**
+ * MediaItem.fromId asks the app to load the track and takes the first LOAD_SINGLE_MEDIA_ITEM success
+ * or failure the app dispatches, for any item; TIDAL's own screens load items at the same time. So it
+ * could come back empty, or with another track under this id. The answer is checked against the id
+ * (a wrong one is dropped from Luna's cache). An empty answer is checked with TIDAL once: a 404 is a
+ * track TIDAL no longer serves here (most of them, checked 2026-11-14), and only a track TIDAL does
+ * have is loaded again, so unavailable favorites cost one request and no waiting.
+ */
+class TrackNotHandedOver extends Error {}
+
+/** The streamable alternative from the last "Find alternatives for unavailable tracks" run, as text. */
+const knownAlternative = async (trackId: string) => {
+	const root = settings.defaultPath;
+	if (root === undefined) return undefined;
+	try {
+		const report = JSON.parse((await readLibraryReport(root, "_tidal-unavailable-tracks.json")) ?? "{}") as {
+			rows?: { id?: string | number; alternative?: { id?: string | number; title?: string; artists?: string; album?: string } }[];
+		};
+		const alternative = report.rows?.find((row) => String(row.id) === trackId)?.alternative;
+		if (alternative?.id === undefined) return undefined;
+		return `${alternative.artists ? `${alternative.artists} - ` : ""}${alternative.title ?? "?"}${alternative.album ? ` (${alternative.album})` : ""}, tidal.com/browse/track/${alternative.id}`;
+	} catch {
+		return undefined;
+	}
+};
+const lunaInstances = () => (MediaItem as unknown as { _instances?: Record<string, Record<string, unknown>> })._instances?.mediaItems;
+const loadTrack = async (itemId: redux.ItemId): Promise<MediaItem | undefined> => {
+	for (let attempt = 1; attempt <= 3; attempt++) {
+		const mediaItem = await withTimeout(MediaItem.fromId(itemId, "track"), 60_000, `Loading track ${itemId}`).catch(() => undefined);
+		if (mediaItem !== undefined && String(mediaItem.tidalItem.id) === String(itemId)) return mediaItem;
+		if (mediaItem !== undefined) delete lunaInstances()?.[String(itemId)];
+		else if (attempt === 1) {
+			// No answer at all is not "unavailable": only TIDAL's own 404 is.
+			const known = await withTimeout(TidalApi.track(itemId), 30_000, `TIDAL track ${itemId}`).then(
+				(track) => track !== undefined,
+				(error) => (/timed out/.test(String(error)) ? "no answer" : false),
+			);
+			if (known === "no answer") throw new TrackNotHandedOver(`TIDAL did not answer for track ${itemId}; trying again later`);
+			if (!known) return undefined;
+		}
+		await wait(1500 * attempt);
+	}
+	throw new TrackNotHandedOver(`TIDAL has track ${itemId}, but the app did not hand it over; tried 3 times, trying again later`);
+};
+
 type ResolvedPlayback = {
 	playbackInfo: NonNullable<Awaited<ReturnType<typeof getPlaybackInfo>>>;
 	quality: redux.AudioQuality;
 	/** Delivered by the Atmos sign-in (see atmos.ts), so a retry asks that profile again. */
 	atmos?: boolean;
+};
+
+/**
+ * The Atmos stream through the Atmos sign-in. A 401 means the sign-in expired: remembered (the settings
+ * page shows it), told once, and Atmos-only tracks stop asking TIDAL until the next sign-in.
+ */
+const atmosPlaybackInfo = async (trackId: redux.ItemId) => {
+	try {
+		const playbackInfo = await getAtmosPlaybackInfo(trackId);
+		await clearAtmosSignInExpired();
+		return playbackInfo;
+	} catch (error) {
+		if (isAtmosSignInError(error) && (await markAtmosSignInExpired())) {
+			trace.msg.err("Dolby Atmos sign-in has expired. Sign in again in Song Manager Deluxe settings (Dolby Atmos sign-in); Atmos-only tracks wait until then.");
+		}
+		throw error;
+	}
 };
 
 const advertisesAtmos = (mediaItem: MediaItem) => {
@@ -230,6 +396,9 @@ const resolvePlaybackInfo = async (mediaItem: MediaItem): Promise<ResolvedPlayba
 	if (preferredQuality === "HI_RES_LOSSLESS" || preferredQuality === "HI_RES") {
 		qualityCandidates.push("LOSSLESS");
 	}
+	// Not in lossless at all: whatever TIDAL has (the user's choice, 2026-11-14). Such a file is AAC and its
+	// album folder gets the " [AAC]" marker, so it never passes for a lossless copy.
+	for (const lossy of ["HIGH", "LOW"] as redux.AudioQuality[]) if (!qualityCandidates.includes(lossy)) qualityCandidates.push(lossy);
 
 	let lastError: unknown;
 	for (const quality of qualityCandidates) {
@@ -260,7 +429,9 @@ const resolvePlaybackInfo = async (mediaItem: MediaItem): Promise<ResolvedPlayba
 					? `Track ${mediaItem.id} is only on TIDAL in Dolby Atmos: sign in to Dolby Atmos in the plugin settings to download it`
 					: `Track ${mediaItem.id} is only on TIDAL in Dolby Atmos, which TIDAL does not serve to the desktop app`,
 			);
-		const playbackInfo = await getAtmosPlaybackInfo(mediaItem.id);
+		// Known expired: no request that TIDAL is sure to refuse; the next startup scan tries again after a sign-in.
+		if (isAtmosSignInExpired()) throw new Error(`Track ${mediaItem.id} is only on TIDAL in Dolby Atmos and the Dolby Atmos sign-in has expired: sign in again in the plugin settings`);
+		const playbackInfo = await atmosPlaybackInfo(mediaItem.id);
 		if (playbackInfo !== undefined) return { playbackInfo, quality: preferredQuality, atmos: true };
 		lastError = new Error(`Track ${mediaItem.id} is not available in Dolby Atmos either`);
 	}
@@ -375,7 +546,7 @@ const downloadWithRetry = async (
 			const playbackInfo = attempt === 1
 				? initialPlayback.playbackInfo
 				: initialPlayback.atmos
-					? await getAtmosPlaybackInfo(mediaItem.id)
+					? await atmosPlaybackInfo(mediaItem.id)
 					: await getPlaybackInfo(mediaItem.id, initialPlayback.quality);
 			if (playbackInfo === undefined) throw new Error(`Track ${mediaItem.id} is not available`);
 			await safeDownload(playbackInfo, path, downloadTags, mediaItem.id);
@@ -407,6 +578,20 @@ const getAlbumTagOverrides = async (album: Album): Promise<Partial<TagValues>> =
 	return overrides;
 };
 
+/**
+ * Names the user wants in English (2026-12-30) are not translated here: a wrong translation would decide the
+ * folder. The user is told once per folder, and picks the English name.
+ */
+const reportedEastAsianFolders = new Set<string>();
+const reportEastAsianName = (path: string | string[]) => {
+	const relativePath = (Array.isArray(path) ? path[path.length - 1] : path).replaceAll("\\", "/");
+	if (!hasEastAsianCharacters(relativePath)) return;
+	const folder = relativePath.slice(0, relativePath.lastIndexOf("/")) || relativePath;
+	if (reportedEastAsianFolders.has(folder)) return;
+	reportedEastAsianFolders.add(folder);
+	trace.msg.log(`Saved with Japanese, Chinese or Korean characters in its name, an English name is still needed: ${relativePath}`);
+};
+
 const queueFavoriteDownload = (
 	itemId: redux.ItemId,
 	fromFavoritedAlbum = false,
@@ -436,12 +621,17 @@ const queueFavoriteDownload = (
 	// Luna's IndexedDB cache closing) is bookkeeping and must not be reported as a failed download.
 	let audioSaved = false;
 
-	autoDownloadQueue = autoDownloadQueue
+	// Downloads before checks (the user's choice, 2026-11-14): what was just favorited first, then what the
+	// startup scan still has to download, and only then the re-check of tracks TIDAL could not load before.
+	const priority = !startupResume ? 0 : isTrackUnavailable(itemId) ? 2 : 1;
+	enqueueTrackJob(priority, () => Promise.resolve()
 		.then(async () => {
 			// Already downloaded: decided from the local index and disk alone, with no TIDAL request.
 			// Before this, every startup scan fetched track, tags and playback info for each existing file.
 			// New favorites use it too, so a track already on disk under another name is not downloaded twice.
-			await reindexOnStartup();
+			// They do not wait for the startup re-index, though (the user's choice, 2026-11-14): the index of
+			// the previous run and the file at its final path decide. Only a file moved since then could be fetched twice.
+			if (startupResume) await reindexOnStartup();
 			const indexedPath = getIndexedDownloadPath(itemId);
 			if (indexedPath !== undefined && (await audioFileExists(indexedPath))) {
 				if (!startupResume) trace.log(`Auto-download skipped, already on disk: ${Array.isArray(indexedPath) ? indexedPath.join("\\") : indexedPath}`);
@@ -453,6 +643,7 @@ const queueFavoriteDownload = (
 			// The startup scan may reach many missing tracks: pace them like albums.
 			if (startupResume) await wait(albumScanPaceMs);
 			await waitForRateLimit();
+			await waitForDiskSpace();
 			// Still wanted? An album removed from the Collection drops its queued tracks, unless the track is a favorite itself.
 			const albumKey = albumTrackIds.get(itemKey);
 			const isAlbumTrack = albumKey !== undefined && isFavoriteAlbum(albumKey);
@@ -467,16 +658,20 @@ const queueFavoriteDownload = (
 				return;
 			}
 
-			const sourceMediaItem = await MediaItem.fromId(itemId, "track");
+			const sourceMediaItem = await loadTrack(itemId);
 			if (sourceMediaItem === undefined) {
 				await markTrackUnavailable(itemId);
 				throw new Error(`TIDAL could not load this track (removed from TIDAL or not available here)`);
 			}
-			await markTrackAvailable(itemId);
 			// Known before any tag work, so even a failure further down is reported by name.
 			logEntry.artist = sourceMediaItem.tidalItem.artists?.[0]?.name;
 			logEntry.title = formatTidalTitle(sourceMediaItem.tidalItem.title, sourceMediaItem.tidalItem.version);
 			logEntry.album ??= sourceMediaItem.tidalItem.album?.title;
+			// Grey in TIDAL's own lists: still tried in every format, since those flags are not always right (the
+			// user's choice, 2026-11-14); the user is told either way what came of it.
+			const streamFlags = sourceMediaItem.tidalItem as { allowStreaming?: boolean; streamReady?: boolean };
+			const greyOnTidal = streamFlags.allowStreaming === false || streamFlags.streamReady === false;
+			if (!greyOnTidal) await markTrackAvailable(itemId);
 			let mediaItem = sourceMediaItem;
 			if (settings.useRealMAX) mediaItem = (await mediaItem.max()) ?? mediaItem;
 
@@ -503,7 +698,7 @@ const queueFavoriteDownload = (
 				getFileExtension(resolvedPlayback.playbackInfo),
 				presentationTags,
 			);
-			fileName = addFolderVariants(fileName, variants, multiDiscAlbum);
+			fileName = shortenFeaturedInFileName(addFolderVariants(fileName, variants, multiDiscAlbum));
 			const audioPath = [libraryBase, fileName];
 
 			if (!((settings.skipExistingFiles || startupResume) && (await audioFileExists(audioPath)))) {
@@ -511,7 +706,15 @@ const queueFavoriteDownload = (
 					tags: getEmbeddedTags(archiveTags),
 					coverUrl,
 				});
+				consecutiveForbidden = 0;
+				stalledRounds.delete(itemKey);
 				trace.log(`Auto-downloaded newly favorited track: ${tags.artist?.[0]} - ${tags.title}`);
+				if (greyOnTidal) await markTrackAvailable(itemId);
+				// Not in the quality asked for (or grey on TIDAL): say in what format it came, for what the user favorited.
+				const lowerFormat = resolvedPlayback.quality !== settings.downloadQuality || resolvedPlayback.atmos === true;
+				if (!startupResume && (greyOnTidal || lowerFormat)) {
+					trace.msg.log(`${describeTrack()}${greyOnTidal ? " is greyed out on TIDAL, but it" : ""} was downloaded as ${downloadedAudio ?? resolvedPlayback.quality}.`);
+				}
 				await logDownload(settings.defaultPath, {
 					...logEntry,
 					status: "downloaded",
@@ -528,6 +731,7 @@ const queueFavoriteDownload = (
 
 			const label = `${tags.artist?.[0]} - ${tags.title}`;
 			await afterAudioSaved(`download index for ${label}`, async () => {
+				reportEastAsianName(audioPath);
 				await rememberDownloadedTrack(itemId, audioPath);
 				if (String(mediaItem.id) !== itemKey) await rememberDownloadedTrack(mediaItem.id, audioPath);
 			});
@@ -554,6 +758,44 @@ const queueFavoriteDownload = (
 				requeue = true;
 				return;
 			}
+			// Every format refused (Hi-Res, Lossless, AAC, Dolby Atmos): unavailable here; the user is told, with
+			// the streamable alternative "Find alternatives for unavailable tracks" found for it, when there is one.
+			// (An Atmos-only track waiting for a sign-in is not unavailable: it keeps its own message below. With
+			// Atmos switched off, 2026-11-14, an Atmos-only track counts as unavailable like any other.)
+			const atmosOnly = /which TIDAL does not serve to the desktop app/.test(String(error));
+			if (atmosOnly || /is not available at [A-Z_]+|not available in Dolby Atmos either|no longer has track \d+ \(404\)/.test(String(error))) {
+				await markTrackUnavailable(itemId);
+				await logDownload(settings.defaultPath, { ...logEntry, status: "failed", details: `not available in any format here: ${String(error)}` });
+				const alternative = await knownAlternative(itemKey);
+				const goneFromAlbum = /no longer has track \d+ \(404\)/.test(String(error));
+				const message = atmosOnly
+					? `${describeTrack()} is on TIDAL only in Dolby Atmos, which cannot be downloaded (TIDAL refuses the Atmos sign-in).${alternative ? ` Stereo alternative: ${alternative}` : " Look for a stereo release, or use Find alternatives for unavailable tracks."}`
+					: goneFromAlbum
+						? `TIDAL no longer has ${describeTrack()} (404), although its album still lists it.${alternative ? ` Alternative: ${alternative}` : ""}`
+						: `${describeTrack()} is not available on TIDAL here in any format (Hi-Res, Lossless, AAC).${alternative ? ` Alternative: ${alternative}` : ""}`;
+				if (startupResume) trace.warn(message);
+				else trace.msg.err(message);
+				return;
+			}
+			// Disk full: not this track's fault. It goes to the back of the queue, and the queue waits for space.
+			if (isDiskFull(error)) {
+				noteDiskFull();
+				trace.warn(`Library disk is full while saving ${describeTrack()}; it waits at the end of the queue.`);
+				requeue = true;
+				return;
+			}
+			// No data for a minute: the next tracks go first, this one comes back after a full round (3 rounds at most).
+			if (isStalled(error)) {
+				const round = (stalledRounds.get(itemKey) ?? 0) + 1;
+				if (round < maxStalledRounds) {
+					stalledRounds.set(itemKey, round);
+					trace.warn(`${describeTrack()} got no data from TIDAL for a minute; trying the next tracks first (round ${round}/${maxStalledRounds}).`);
+					requeue = true;
+					return;
+				}
+				stalledRounds.delete(itemKey);
+			}
+			if (isForbidden(error)) consecutiveForbidden++;
 			if (retryableDownloadError(error)) {
 				const retryNumber = (deferredRetryCounts.get(itemKey) ?? 0) + 1;
 				const delay = deferredRetryDelays[retryNumber - 1];
@@ -589,7 +831,7 @@ const queueFavoriteDownload = (
 			queuedFavoriteIds.delete(itemKey);
 			albumTrackIds.delete(itemKey);
 			if (requeue) queueFavoriteDownload(itemId, fromFavoritedAlbum, albumTagOverrides, sourceAlbum, startupResume, multiDiscAlbum);
-		});
+		}));
 };
 
 const queueAlbumDownload = (albumId: redux.ItemId, startupResume = false) => {
@@ -616,7 +858,9 @@ const queueAlbumDownload = (albumId: redux.ItemId, startupResume = false) => {
 			noteSuccess(`album:${albumKey}`);
 			const mediaItems: MediaItem[] = [];
 			for await (const mediaItem of albumItems) mediaItems.push(mediaItem);
-			await reindexOnStartup();
+			// For the Collection statistics; the album was loaded anyway.
+			if (mediaItems.length > 0) await rememberAlbumTracks(albumId, mediaItems.map((mediaItem) => mediaItem.id));
+			if (startupResume) await reindexOnStartup();
 			const present = await Promise.all(
 				mediaItems.map(async (mediaItem) => {
 					const indexedPath = getIndexedDownloadPath(mediaItem.id);
@@ -674,6 +918,7 @@ const resumeCollectionAlbums = (albumIds: redux.ItemId[], trackIds: redux.ItemId
 	}
 	// Re-index first, so albums renamed or moved on disk are recognized instead of downloaded again.
 	void reindexOnStartup().finally(() => {
+		if (superseded()) return;
 		if (settings.autoDownloadAlbums) {
 			trace.log(`Startup Collection scan queued ${albumIds.length} favorite album(s). Existing audio files will be skipped.`);
 			for (const albumId of albumIds) queueAlbumDownload(albumId, true);
@@ -756,7 +1001,7 @@ const queueUnfavoritedTrack = (trackId: string, root: string) => {
 		// The file can stand for other ids too (a RealMAX substitute): keep it while any of them is a favorite.
 		const sharedFavorite = trackIdsForPath(path).some(isFavoriteTrack);
 		if (sharedFavorite) return;
-		const mediaItem = await MediaItem.fromId(trackId, "track").catch(() => undefined);
+		const mediaItem = await loadTrack(trackId).catch(() => undefined);
 		const albumId = mediaItem?.tidalItem.album?.id;
 		const label = mediaItem ? `${mediaItem.tidalItem.artists?.[0]?.name ?? ""} - ${formatTidalTitle(mediaItem.tidalItem.title, mediaItem.tidalItem.version)}` : `track ${trackId}`;
 		// Without its album we cannot tell whether a Collection album still holds it: keep the file.
@@ -782,7 +1027,7 @@ const queueUnfavoritedTrack = (trackId: string, root: string) => {
 // the old file goes to quarantine. Only lossless stereo FLAC replaces a FLAC; anything else is skipped.
 setTidalReplacer(async (root, trackId, path) => {
 	await waitForRateLimit();
-	const mediaItem = await MediaItem.fromId(trackId, "track");
+	const mediaItem = await loadTrack(trackId);
 	if (mediaItem === undefined) return "TIDAL no longer has this track";
 	const { tags, coverUrl } = await mediaItem.flacTags();
 	const archiveTags = await getStablePathTags(mediaItem, tags);
@@ -837,11 +1082,13 @@ unloads.add(
 );
 
 /**
- * The desktop app does not see tracks and albums added to the Collection on the phone until it restarts.
- * Every 30 minutes one request asks TIDAL for the Collection's ids and the new ones are downloaded.
- * Removals on the phone are ignored: only a removal made here moves a file (see checkUnfavoritedTracks).
+ * The desktop app does not see tracks and albums added to the Collection on the phone or in the browser
+ * until it restarts. Every 10 minutes (the user's choice, 2026-11-14) one request asks TIDAL for the
+ * Collection's ids; the new ones are downloaded, and the app is asked to load its Collection again so their
+ * hearts show without a restart. Removals elsewhere are ignored: only a removal made here moves a file (see
+ * checkUnfavoritedTracks).
  */
-const collectionPollMs = 30 * 60_000;
+const collectionPollMs = 10 * 60_000;
 const pollCollection = async () => {
 	if (superseded() || !favoriteStateHydrated || settings.defaultPath === undefined) return;
 	if (!(settings.autoDownloadFavorites || settings.autoDownloadAlbums)) return;
@@ -862,11 +1109,24 @@ const pollCollection = async () => {
 	for (const albumId of newAlbums) otherDeviceAlbums.add(albumId);
 	if (settings.autoDownloadAlbums) for (const albumId of newAlbums) queueAlbumDownload(albumId, true);
 	if (settings.autoDownloadFavorites) for (const trackId of newTracks) queueFavoriteDownload(trackId, false, undefined, undefined, true);
+	// Show them in the app as well. Whether the app really reloads is written to the log, to check it worked.
+	try {
+		redux.actions["content/LOAD_ALL_FAVORITES"]();
+	} catch (error) {
+		trace.warn(`Could not ask the app to reload its Collection: ${String(error)}`);
+		return;
+	}
+	safeTimeout(unloads, () => {
+		const favorites = redux.store.getState().favorites;
+		const shownTracks = newTracks.filter((trackId) => favorites.tracks.some((favoriteId) => String(favoriteId) === trackId)).length;
+		const shownAlbums = newAlbums.filter((albumId) => favorites.albums.some((favoriteId) => String(favoriteId) === albumId)).length;
+		trace.log(`Collection reload: the app now shows ${shownTracks}/${newTracks.length} new track(s) and ${shownAlbums}/${newAlbums.length} new album(s).`);
+	}, 15_000);
 };
 safeInterval(
 	unloads,
 	() => {
-		pollCollection().catch((error) => trace.warn(`Collection check failed, trying again in 30 minutes: ${String(error)}`));
+		pollCollection().catch((error) => trace.warn(`Collection check failed, trying again in 10 minutes: ${String(error)}`));
 	},
 	collectionPollMs,
 );
@@ -982,6 +1242,7 @@ ContextMenu.onMediaItem(unloads, async ({ mediaCollection, contextMenu }) => {
 		downloadButton.elem.classList.add("download-button");
 		let downloadedCount = 0;
 		let skippedCount = 0;
+		let failedCount = 0;
 		const sourceAlbum = mediaCollection instanceof Album ? mediaCollection : undefined;
 		const albumTagOverrides = sourceAlbum === undefined ? undefined : await getAlbumTagOverrides(sourceAlbum);
 		// An album is judged as a whole; a playlist track by its own album, without RealMAX lookups on it.
@@ -997,113 +1258,123 @@ ContextMenu.onMediaItem(unloads, async ({ mediaCollection, contextMenu }) => {
 				if (downloadState.cancel) break;
 				const sourceMediaItem = mediaItem;
 				const sourceItemId = mediaItem.id;
-				if (settings.useRealMAX) {
-					downloadButton.text = `Checking RealMax...`;
-					mediaItem = (await mediaItem.max()) ?? mediaItem;
-				}
-
-				downloadButton.text = `Loading tags...`;
-				const downloadedTagInfo = await mediaItem.flacTags();
-				const sourceTagInfo = sourceMediaItem === mediaItem ? downloadedTagInfo : await sourceMediaItem.flacTags();
-				const { tags } = downloadedTagInfo;
-				const coverUrl = sourceTagInfo.coverUrl ?? downloadedTagInfo.coverUrl;
-				const archiveTags = await getStablePathTags(sourceMediaItem, tags, albumTagOverrides, mediaItem);
-				const resolvedPlayback = await resolvePlaybackInfo(mediaItem);
-				const { downloadedAudio } = getActualDownloadFormat(resolvedPlayback);
-				const variants = getPathVariants(resolvedPlayback, await collectionMarkers(sourceMediaItem));
-				const presentationTags: ArchiveTagValues = { ...archiveTags, variantSuffix: formatVariantSuffix(variants) };
-				const multiDiscAlbum = sourceIsMultiDisc ?? (await mediaItem.album().then((album) => (album === undefined ? false : isMultiDiscAlbum(album))));
-
-				downloadButton.text = `Fetching filename...`;
-				let fileName = await getFileName(
-					mediaItem,
-					resolvedPlayback.quality,
-					albumTagOverrides,
-					multiDiscAlbum,
-					getFileExtension(resolvedPlayback.playbackInfo),
-					presentationTags,
-				);
-				fileName = addFolderVariants(fileName, variants, multiDiscAlbum);
-
-				downloadButton.text = `Fetching download path...`;
-				const path = downloadFolder !== undefined ? [downloadFolder, fileName] : await getDownloadPath(fileName);
-				if (path === undefined) return;
-
-				const indexedPath = getIndexedDownloadPath(sourceItemId) ?? getIndexedDownloadPath(mediaItem.id);
-				const alreadyExists =
-					settings.skipExistingFiles && ((await audioFileExists(path)) || (indexedPath !== undefined && (await audioFileExists(indexedPath))));
-				let downloadSucceeded = false;
-				if (alreadyExists) {
-					skippedCount++;
-					downloadButton.text = `Skipped existing (${skippedCount})`;
-				} else {
-					downloadButton.text = `Downloading...`;
-					const clearInterval = safeInterval(
-						unloads,
-						async () => {
-							const progress = await safeDownloadProgress(mediaItem.id);
-							if (progress === undefined) return;
-							const { total, downloaded } = progress;
-							if (total === undefined || downloaded === undefined || total <= 0) return;
-							const percent = (downloaded / total) * 100;
-							downloadButton.elem!.style.setProperty("--progress", `${percent}%`);
-							const downloadedMB = (downloaded / 1048576).toFixed(0);
-							const totalMB = (total / 1048576).toFixed(0);
-							downloadButton.text = `Downloading... ${downloadedMB}/${totalMB}MB ${percent.toFixed(0)}%`;
-						},
-						50,
-					);
-					const logEntry = {
-						source: "manual" as const,
-						artist: tags.artist?.[0],
-						album: archiveTags.album,
-						title: String(tags.title ?? ""),
-						trackId: mediaItem.id,
-						requested: settings.downloadQuality,
-						file: path,
-					};
-					try {
-						const delivered = await downloadWithRetry(mediaItem, path, resolvedPlayback, {
-							tags: getEmbeddedTags(archiveTags),
-							coverUrl,
-						});
-						downloadedCount++;
-						downloadSucceeded = true;
-						await logDownload(settings.defaultPath, { ...logEntry, status: "downloaded", delivered });
-					} catch (error) {
-						await logDownload(settings.defaultPath, { ...logEntry, status: "failed", details: String(error) });
-						trace.msg.err.withContext(`Failed to download ${tags.title}`)(error);
-					} finally {
-						clearInterval();
+				try {
+					if (settings.useRealMAX) {
+						downloadButton.text = `Checking RealMax...`;
+						mediaItem = (await mediaItem.max()) ?? mediaItem;
 					}
-				}
-				if (alreadyExists || downloadSucceeded) {
-					await afterAudioSaved(`download index for ${tags.title}`, async () => {
-						await rememberDownloadedTrack(sourceItemId, path);
-						if (String(mediaItem.id) !== String(sourceItemId)) await rememberDownloadedTrack(mediaItem.id, path);
-					});
-				}
 
-				if (settings.saveCoverArt && coverUrl !== undefined) {
-					downloadButton.text = `Saving cover art...`;
-					await afterAudioSaved(`cover art for ${archiveTags.album}`, () => saveCoverArt(path, getCoverFileName(presentationTags), coverUrl));
-				}
+					downloadButton.text = `Loading tags...`;
+					const downloadedTagInfo = await mediaItem.flacTags();
+					const sourceTagInfo = sourceMediaItem === mediaItem ? downloadedTagInfo : await sourceMediaItem.flacTags();
+					const { tags } = downloadedTagInfo;
+					const coverUrl = sourceTagInfo.coverUrl ?? downloadedTagInfo.coverUrl;
+					const archiveTags = await getStablePathTags(sourceMediaItem, tags, albumTagOverrides, mediaItem);
+					const resolvedPlayback = await resolvePlaybackInfo(mediaItem);
+					const { downloadedAudio } = getActualDownloadFormat(resolvedPlayback);
+					const variants = getPathVariants(resolvedPlayback, await collectionMarkers(sourceMediaItem));
+					const presentationTags: ArchiveTagValues = { ...archiveTags, variantSuffix: formatVariantSuffix(variants) };
+					const multiDiscAlbum = sourceIsMultiDisc ?? (await mediaItem.album().then((album) => (album === undefined ? false : isMultiDiscAlbum(album))));
 
-				if (settings.saveAlbumCredits) {
-					downloadButton.text = `Saving album credits...`;
-					await afterAudioSaved(`album credits for ${archiveTags.album}`, async () => {
-						const credits =
-							sourceAlbum === undefined
-								? await makeAlbumCreditsText(mediaItem, downloadedAudio)
-								: await makeAlbumCreditsTextForAlbum(sourceAlbum, downloadedAudio);
-						if (credits !== undefined) await saveTextFileNextToAudio(path, getCreditsFileName(presentationTags), credits);
-					});
+					downloadButton.text = `Fetching filename...`;
+					let fileName = await getFileName(
+						mediaItem,
+						resolvedPlayback.quality,
+						albumTagOverrides,
+						multiDiscAlbum,
+						getFileExtension(resolvedPlayback.playbackInfo),
+						presentationTags,
+					);
+					fileName = shortenFeaturedInFileName(addFolderVariants(fileName, variants, multiDiscAlbum));
+
+					downloadButton.text = `Fetching download path...`;
+					const path = downloadFolder !== undefined ? [downloadFolder, fileName] : await getDownloadPath(fileName);
+					if (path === undefined) return;
+
+					const indexedPath = getIndexedDownloadPath(sourceItemId) ?? getIndexedDownloadPath(mediaItem.id);
+					const alreadyExists =
+						settings.skipExistingFiles && ((await audioFileExists(path)) || (indexedPath !== undefined && (await audioFileExists(indexedPath))));
+					let downloadSucceeded = false;
+					if (alreadyExists) {
+						skippedCount++;
+						downloadButton.text = `Skipped existing (${skippedCount})`;
+					} else {
+						downloadButton.text = `Downloading...`;
+						const clearInterval = safeInterval(
+							unloads,
+							async () => {
+								const progress = await safeDownloadProgress(mediaItem.id);
+								if (progress === undefined) return;
+								const { total, downloaded } = progress;
+								if (total === undefined || downloaded === undefined || total <= 0) return;
+								const percent = (downloaded / total) * 100;
+								downloadButton.elem!.style.setProperty("--progress", `${percent}%`);
+								const downloadedMB = (downloaded / 1048576).toFixed(0);
+								const totalMB = (total / 1048576).toFixed(0);
+								downloadButton.text = `Downloading... ${downloadedMB}/${totalMB}MB ${percent.toFixed(0)}%`;
+							},
+							50,
+						);
+						const logEntry = {
+							source: "manual" as const,
+							artist: tags.artist?.[0],
+							album: archiveTags.album,
+							title: String(tags.title ?? ""),
+							trackId: mediaItem.id,
+							requested: settings.downloadQuality,
+							file: path,
+						};
+						try {
+							const delivered = await downloadWithRetry(mediaItem, path, resolvedPlayback, {
+								tags: getEmbeddedTags(archiveTags),
+								coverUrl,
+							});
+							downloadedCount++;
+							downloadSucceeded = true;
+							await logDownload(settings.defaultPath, { ...logEntry, status: "downloaded", delivered });
+						} catch (error) {
+							failedCount++;
+							await logDownload(settings.defaultPath, { ...logEntry, status: "failed", details: String(error) });
+							trace.msg.err.withContext(`Failed to download ${tags.title}`)(error);
+						} finally {
+							clearInterval();
+						}
+					}
+					if (alreadyExists || downloadSucceeded) {
+						await afterAudioSaved(`download index for ${tags.title}`, async () => {
+							if (downloadSucceeded) reportEastAsianName(path);
+							await rememberDownloadedTrack(sourceItemId, path);
+							if (String(mediaItem.id) !== String(sourceItemId)) await rememberDownloadedTrack(mediaItem.id, path);
+						});
+					}
+
+					if (settings.saveCoverArt && coverUrl !== undefined) {
+						downloadButton.text = `Saving cover art...`;
+						await afterAudioSaved(`cover art for ${archiveTags.album}`, () => saveCoverArt(path, getCoverFileName(presentationTags), coverUrl));
+					}
+
+					if (settings.saveAlbumCredits) {
+						downloadButton.text = `Saving album credits...`;
+						await afterAudioSaved(`album credits for ${archiveTags.album}`, async () => {
+							const credits =
+								sourceAlbum === undefined
+									? await makeAlbumCreditsText(mediaItem, downloadedAudio)
+									: await makeAlbumCreditsTextForAlbum(sourceAlbum, downloadedAudio);
+							if (credits !== undefined) await saveTextFileNextToAudio(path, getCreditsFileName(presentationTags), credits);
+						});
+					}
+				} catch (error) {
+					// Before this, a failure while preparing a track (tags, album, path) ended the whole run silently.
+					failedCount++;
+					const title = formatTidalTitle(sourceMediaItem.tidalItem.title, sourceMediaItem.tidalItem.version) || String(sourceItemId);
+					await logDownload(settings.defaultPath, { status: "failed", source: "manual", title, trackId: sourceItemId, details: String(error) });
+					trace.msg.err.withContext(`Failed to download ${title}`)(error);
 				}
 			}
 		} finally {
 			downloadState.active = false;
 			downloadState.cancel = false;
-			downloadButton.text = `Done: ${downloadedCount} downloaded, ${skippedCount} skipped`;
+			downloadButton.text = `Done: ${downloadedCount} downloaded, ${skippedCount} skipped` + (failedCount ? `, ${failedCount} failed` : "");
 			downloadButton.elem?.classList.remove("download-button");
 			setTimeout(() => {
 				if (!downloadState.active) downloadButton.text = defaultText;

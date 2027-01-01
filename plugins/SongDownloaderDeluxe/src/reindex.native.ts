@@ -1,4 +1,5 @@
-import { open, readdir } from "fs/promises";
+import { mkdir, open, readdir, readFile, stat, writeFile } from "fs/promises";
+import { homedir } from "os";
 import { basename, dirname, join, resolve } from "path";
 
 const QUARANTINE = "_SongDownloader_Quarantine";
@@ -122,13 +123,45 @@ export type ReindexResult = {
 };
 
 /**
- * Maps TIDAL track ids to the FLAC files under the library root, whatever their folder and file
- * names are now. Nothing is written to disk and TIDAL is never contacted. The quarantine folder is
- * left out, so a quarantined copy never stands in for a missing library file.
+ * What was read from each FLAC last time, by path, with the size and modification time it had then.
+ * A file whose size and time are unchanged is not opened again: the first scan after a cold start read
+ * all 15 500 files from the HDD and took 16 minutes (2026-11-14), which held every download back.
+ * Kept next to TIDAL's own data, never in the library.
  */
-export const reindexLibrary = async (root: string, quarantineFolder?: string): Promise<ReindexResult> => {
+type CachedFlac = { size: number; mtimeMs: number; info: FlacInfo | undefined };
+const defaultCachePath = () => join(process.env.APPDATA ?? homedir(), "TIDAL", "SongDownloaderDeluxe-reindex-cache.json");
+const loadCache = async (cachePath: string): Promise<Record<string, CachedFlac>> => {
+	try {
+		return JSON.parse(await readFile(cachePath, "utf8")) as Record<string, CachedFlac>;
+	} catch {
+		return {};
+	}
+};
+// Only what the index and Identify use: tags are kept for files without a TIDAL id.
+const slimInfo = (info: FlacInfo | undefined): FlacInfo | undefined =>
+	info && { tidalId: info.tidalId, tags: info.tidalId === undefined ? info.tags : {}, durationSeconds: info.durationSeconds, audioMd5: info.audioMd5 };
+
+/**
+ * Maps TIDAL track ids to the FLAC files under the library root, whatever their folder and file
+ * names are now. TIDAL is never contacted; only the read cache is written (outside the library). The
+ * quarantine folder is left out, so a quarantined copy never stands in for a missing library file.
+ */
+export const reindexLibrary = async (root: string, quarantineFolder?: string, cachePath = defaultCachePath()): Promise<ReindexResult> => {
 	const chosenQuarantine = quarantineFolder ? resolve(quarantineFolder).toLowerCase() : undefined;
 	const result: ReindexResult = { entries: {}, scanned: 0, withoutId: 0, failed: 0, unidentified: [], sameAudioAsIdentified: [] };
+	const previous = await loadCache(cachePath);
+	const next: Record<string, CachedFlac> = {};
+	const readCached = async (path: string) => {
+		const { size, mtimeMs } = await stat(path);
+		const known = previous[path];
+		if (known !== undefined && known.size === size && known.mtimeMs === mtimeMs) {
+			next[path] = known;
+			return known.info;
+		}
+		const info = slimInfo(await readFlacInfo(path));
+		next[path] = { size, mtimeMs, info };
+		return info;
+	};
 	const idByAudio = new Map<string, { id: string; path: string }>();
 	const unidentifiedAudio = new Map<string, string>();
 	const walk = async (dir: string): Promise<void> => {
@@ -149,7 +182,7 @@ export const reindexLibrary = async (root: string, quarantineFolder?: string): P
 			if (!/\.flac$/i.test(entry.name)) continue;
 			result.scanned++;
 			try {
-				const info = await readFlacInfo(path);
+				const info = await readCached(path);
 				if (info?.tidalId !== undefined) {
 					result.entries[info.tidalId] ??= path;
 					if (info.audioMd5) idByAudio.set(info.audioMd5, { id: info.tidalId, path });
@@ -164,6 +197,9 @@ export const reindexLibrary = async (root: string, quarantineFolder?: string): P
 		}
 	};
 	await walk(root);
+	// Files gone from the library drop out of the cache with this write.
+	await mkdir(dirname(cachePath), { recursive: true }).catch(() => undefined);
+	await writeFile(cachePath, JSON.stringify(next)).catch(() => undefined);
 	result.unidentified = result.unidentified.filter((file) => {
 		const twin = idByAudio.get(unidentifiedAudio.get(file.path) ?? "");
 		if (twin === undefined) return true;

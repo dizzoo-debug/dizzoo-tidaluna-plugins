@@ -103,8 +103,17 @@ export const libraryRootFor = (album: { soundtrack: boolean; variousArtists: boo
 	return album.albumArtist;
 };
 
+/** "Various Artists" as Japanese releases on TIDAL write it: ヴァリアス・アーティスト, also with バ, a plain space or no dot, and …ツ. */
+const japaneseVariousArtists = /^(?:ヴァリアス|バリアス)[・･\s]*アーティス(?:ト|ツ)$/;
+
+/** Folders and ALBUMARTIST say "Various Artists" for the Japanese name too (the user's choice, 2026-12-30); other names stay. */
+export const englishVariousArtists = (artist: string) => (japaneseVariousArtists.test(artist.trim().normalize("NFKC")) ? "Various Artists" : artist);
+
 export const isVariousArtists = (artists: string[]) =>
-	artists.some((artist) => /^(?:various\s+artists|v\.\s*a\.)$/i.test(artist.trim()));
+	artists.some((artist) => /^(?:various\s+artists|v\.\s*a\.)$/i.test(englishVariousArtists(artist).trim()));
+
+/** Japanese, Chinese or Korean characters, full-width punctuation ("：") included: names the user wants in English. */
+export const hasEastAsianCharacters = (text: string) => /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\uff00-\uffef]/.test(text);
 
 export const formatVariantSuffix = (variants: EditionVariant[]) =>
 	variantOrder
@@ -134,6 +143,30 @@ export const addEditionVariant = (suffix: string | undefined, variant: EditionVa
 	const marker = `[${variant}]`;
 	if (suffix?.toLowerCase().includes(marker.toLowerCase())) return suffix;
 	return `${suffix ?? ""} ${marker}`;
+};
+
+/**
+ * NTFS allows 255 characters per file name, and a download is first written as
+ * "<name>.<12 chars>.songdownloader.part" (33 more), so a file name may have 222. Titles listing a whole
+ * cast reached 288 (2026-11-14) and could not be saved. Only such names change, and only the featured
+ * list (the user's choice): "(feat. A, B & kt.)" with as many names as fit. The TITLE tag keeps all of
+ * them. A name that still does not fit is returned unchanged.
+ */
+export const maxFileNameLength = 255 - 33;
+export const shortenFeaturedInFileName = (path: string, maxNameLength = maxFileNameLength) => {
+	const slash = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
+	const folder = path.slice(0, slash + 1);
+	const name = path.slice(slash + 1);
+	if (name.length <= maxNameLength) return path;
+	const feat = /\(feat\. ([^()]+)\)/.exec(name);
+	if (feat === null) return path;
+	const names = feat[1].split(/, | & /).filter(Boolean);
+	for (let keep = names.length - 1; keep >= 1; keep--) {
+		const shortened = `(feat. ${names.slice(0, keep).join(", ")} & kt.)`;
+		const candidate = name.slice(0, feat.index) + shortened + name.slice(feat.index + feat[0].length);
+		if (candidate.length <= maxNameLength) return folder + candidate;
+	}
+	return path;
 };
 
 export const sanitizeLibraryComponent = (value: string) => {

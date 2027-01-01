@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -70,7 +70,8 @@ try {
 	await writeFile(withId3, Buffer.concat([Buffer.from([0x49, 0x44, 0x33, 3, 0, 0, 0, 0, 0, 5]), Buffer.alloc(5), flac(["COMMENT=http://www.tidal.com/track/77"])]));
 	assert.equal(await readFlacTidalId(withId3), "77");
 	await rm(withId3);
-	const result = await reindexLibrary(root);
+	const cache = join(tmpdir(), `reindex-cache-${process.pid}.json`);
+	const result = await reindexLibrary(root, undefined, cache);
 	assert.equal(result.entries["42"], kept);
 	assert.equal(result.scanned, 5);
 	assert.equal(result.withoutId, 3);
@@ -79,8 +80,23 @@ try {
 	// A quarantine folder chosen in settings, inside the library under another name, is skipped too.
 	await mkdir(join(root, "Holding", "Artist"), { recursive: true });
 	await writeFile(join(root, "Holding", "Artist", "01 - Artist - Gone.flac"), flac(["COMMENT=http://www.tidal.com/track/88"]));
-	assert.equal((await reindexLibrary(root)).entries["88"] !== undefined, true);
-	assert.equal((await reindexLibrary(root, join(root, "holding"))).entries["88"], undefined);
+	assert.equal((await reindexLibrary(root, undefined, cache)).entries["88"] !== undefined, true);
+	assert.equal((await reindexLibrary(root, join(root, "holding"), cache)).entries["88"], undefined);
+	// An unchanged file (same size and time) is not opened again; a changed one is.
+	const cachedFile = join(root, "Artist", "Artist - Album (2020)", "01 - Artist - Song.flac");
+	const fixedTime = new Date("2026-01-02T03:04:05Z");
+	await utimes(cachedFile, fixedTime, fixedTime);
+	await reindexLibrary(root, undefined, cache);
+	const before = await stat(cachedFile);
+	await writeFile(cachedFile, flac(["COMMENT=http://www.tidal.com/track/99"]));
+	await utimes(cachedFile, fixedTime, fixedTime);
+	assert.equal((await stat(cachedFile)).size, before.size);
+	assert.equal((await reindexLibrary(root, undefined, cache)).entries["42"], cachedFile);
+	await utimes(cachedFile, fixedTime, new Date(fixedTime.getTime() + 60_000));
+	const reread = await reindexLibrary(root, undefined, cache);
+	assert.equal(reread.entries["99"], cachedFile);
+	assert.equal(reread.entries["42"], undefined);
+	await rm(cache, { force: true });
 } finally {
 	await rm(root, { recursive: true, force: true });
 }

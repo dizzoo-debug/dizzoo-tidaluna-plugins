@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import {
 	addEditionVariant,
 	addFolderVariants,
+	englishVariousArtists,
+	hasEastAsianCharacters,
 	formatTitleDates,
 	technicalVariants,
 	formatVariantSuffix,
@@ -11,6 +13,7 @@ import {
 	libraryRootFor,
 	normalizeEdition,
 	sanitizeLibraryComponent,
+	shortenFeaturedInFileName,
 } from "./archiveLayout";
 
 const title = (value: string, version?: string | null, genre?: string | null) => normalizeEdition(value, version, genre).archiveTitle;
@@ -73,3 +76,32 @@ assert.equal(sanitizeLibraryComponent("AC/DC: Live?"), "AC -DC - Live");
 assert.equal(sanitizeLibraryComponent("1992–2002 — Best"), "1992-2002 - Best");
 
 console.log("archiveLayout tests passed");
+
+// File names over NTFS's 255 (less the 33 of the ".part" suffix): only the featured list is shortened.
+const castFolder = "Elton John/Elton John - The Devil Wears Prada - A New Musical (2025) [Hi-Res]/";
+const castName =
+	"08 - The Devil Wears Prada Original West End Cast - In Or Out (feat. Vanessa Williams, Matt Henry, Georgie Buckland, Amy Di Bartolomeo, James Darch, Maddy Ambus, Robertina Bonano, Samuel How, Eleanor Peach, Olivia Saunders & Tara Yasmin) (Pt. 2).flac";
+const shortened = shortenFeaturedInFileName(castFolder + castName);
+const shortenedName = shortened.slice(castFolder.length);
+assert.equal(shortened.startsWith(castFolder), true);
+assert.equal(shortenedName.length <= 222, true);
+assert.match(shortenedName, /^08 - The Devil Wears Prada Original West End Cast - In Or Out \(feat\. Vanessa Williams, Matt Henry, .* & kt\.\) \(Pt\. 2\)\.flac$/);
+assert.equal(shortenedName.includes("Tara Yasmin"), false);
+// Names that fit, and long names without "feat.", stay as they are.
+assert.equal(shortenFeaturedInFileName("A/A - X/01 - A - Song (feat. B & C).flac"), "A/A - X/01 - A - Song (feat. B & C).flac");
+const noFeat = `A/${"x".repeat(240)}.flac`;
+assert.equal(shortenFeaturedInFileName(noFeat), noFeat);
+
+console.log("archiveLayout name length tests passed");
+
+// Japanese "Various Artists" is the same as the English one; other Japanese names are left alone and only noticed.
+for (const name of ["ヴァリアス・アーティスト", "ヴァリアス アーティスト", "ヴァリアスアーティスト", "バリアス・アーティスト", "ヴァリアス・アーティスツ", " ヴァリアス・アーティスト "]) {
+	assert.equal(englishVariousArtists(name), "Various Artists");
+	assert.equal(isVariousArtists([name]), true);
+}
+for (const name of ["あさみみちゃん", "ヴァリアス", "Various Artists", "The Cure"]) assert.equal(englishVariousArtists(name), name);
+assert.equal(isVariousArtists(["あさみみちゃん"]), false);
+for (const text of ["洋楽スーパーヒット", "Baby Music Box：The Moon", "あ", "방탄소년단"]) assert.equal(hasEastAsianCharacters(text), true);
+for (const text of ["Björk - Début", "Šiaurės Lietuva – Žygis", "Sergei Рахманинов", "A…B & kt."]) assert.equal(hasEastAsianCharacters(text), false);
+
+console.log("archiveLayout Japanese name tests passed");

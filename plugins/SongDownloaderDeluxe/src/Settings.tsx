@@ -4,9 +4,12 @@ import { LunaButtonSetting, LunaSelectItem, LunaSelectSetting, LunaSettings, Lun
 
 import React from "react";
 import { albumSearchListName, albumSearchResultName, searchListedAlbums } from "./albumSearch";
+import { findUnavailableTracks, unavailableReportName } from "./unavailableTracks";
 import { atmosAvailable, hasAtmosLogin, signInAtmos, signOutAtmos } from "./atmos";
+import { clearAtmosSignInExpired, isAtmosSignInExpired } from "./atmosStatus";
 import {
 	clearCompleteAlbums,
+	collectionStats,
 	completeAlbumCount,
 	isAlbumComplete,
 	keepOutsideTidal,
@@ -136,6 +139,12 @@ export const Settings = () => {
 		return { all: albums.length, complete, other: completeAlbumCount() - complete };
 	};
 	const [completeAlbums, setCompleteAlbums] = React.useState(collectionState());
+	const currentStats = () => {
+		const favorites = redux.store.getState().favorites;
+		return collectionStats(favorites.tracks, favorites.albums);
+	};
+	const [stats, setStats] = React.useState(currentStats());
+	const percent = (part: number, whole: number) => (whole === 0 ? "0%" : `${Math.floor((part / whole) * 1000) / 10}%`);
 	const [reindexStatus, setReindexStatus] = React.useState<string>();
 	const [identifyStatus, setIdentifyStatus] = React.useState<string>();
 	const [identifyList, setIdentifyList] = React.useState<{ path: string; reason?: string }[]>([]);
@@ -147,8 +156,15 @@ export const Settings = () => {
 	const [notFound, setNotFound] = React.useState<IdentifyResult["notFound"]>([]);
 	const [keepStatus, setKeepStatus] = React.useState<string>();
 	const [albumSearchStatus, setAlbumSearchStatus] = React.useState<string>();
+	const [unavailableStatus, setUnavailableStatus] = React.useState<string>();
 	const [atmosLink, setAtmosLink] = React.useState<{ verificationUri: string; userCode: string }>();
-	const [atmosStatus, setAtmosStatus] = React.useState<string | undefined>(hasAtmosLogin() ? "Signed in to Dolby Atmos." : undefined);
+	const [atmosStatus, setAtmosStatus] = React.useState<string | undefined>(
+		isAtmosSignInExpired()
+			? "Sign-in expired: TIDAL refused it (401). Sign in again; Atmos-only tracks wait until then."
+			: hasAtmosLogin()
+				? "Signed in to Dolby Atmos."
+				: undefined,
+	);
 
 	const relativePath = (path: string) => path.slice(settings.defaultPath?.length ?? 0).replace(/^[\\/]/, "");
 	const runIdentify = async (broad: boolean) => {
@@ -247,18 +263,22 @@ export const Settings = () => {
 				sx={{ whiteSpace: "nowrap", flexShrink: 0, minWidth: "max-content" }}
 				disabled={atmosStatus?.startsWith("Open ")}
 				onClick={async () => {
-					if (hasAtmosLogin()) {
+					// An expired sign-in is replaced by a new one in one click, not signed out first.
+					const expired = isAtmosSignInExpired();
+					if (hasAtmosLogin() && !expired) {
 						await signOutAtmos();
 						setAtmosStatus("Signed out of Dolby Atmos.");
 						return;
 					}
 					try {
+						if (expired) await signOutAtmos();
 						await signInAtmos((link) => {
 							setAtmosLink(link);
 							setAtmosStatus(`Open ${link.verificationUri} and confirm the code ${link.userCode}…`);
 							// The browser opens on its own; the link in the status line opens it again.
 							void Promise.resolve(openExternal(link.verificationUri)).catch(() => undefined);
 						});
+						await clearAtmosSignInExpired();
 						setAtmosLink(undefined);
 						setAtmosStatus("Signed in: Atmos-only tracks are downloaded from now on.");
 					} catch (error) {
@@ -266,7 +286,13 @@ export const Settings = () => {
 						setAtmosStatus(`Sign-in failed: ${String(error)}`);
 					}
 				}}
-				children={atmosStatus?.startsWith("Signed in") || (atmosStatus === undefined && hasAtmosLogin()) ? "Sign out" : "Sign in"}
+				children={
+					atmosStatus?.startsWith("Sign-in expired")
+						? "Sign in again"
+						: atmosStatus?.startsWith("Signed in") || (atmosStatus === undefined && hasAtmosLogin())
+							? "Sign out"
+							: "Sign in"
+				}
 			/>
 			)}
 			<LunaSwitchSetting
@@ -316,6 +342,26 @@ export const Settings = () => {
 				desc="When you remove a track from your favorites here in TIDAL, its downloaded file moves to the quarantine folder (nothing is deleted). Kept when its album is in your Collection. Cover and credits follow only once the album has no tracks left. Removing an album moves nothing; its tracks not downloaded yet are dropped from the queue, favorite tracks still download."
 				checked={quarantineUnfavoritedTracks}
 				onChange={(_, checked) => setQuarantineUnfavoritedTracks((settings.quarantineUnfavoritedTracks = checked))}
+			/>
+			<LunaButtonSetting
+				title="Collection statistics"
+				desc={
+					<>
+						<b>{stats.allTracks}</b> track(s) in your TIDAL Collection, <b>{stats.allTracksOnDisk}</b> of them downloaded ({percent(stats.allTracksOnDisk, stats.allTracks)}).
+						<br />
+						Favorite tracks: {stats.favoriteTracks}, downloaded {stats.favoriteTracksOnDisk}. Albums: {stats.albums} ({stats.albumsComplete} complete on disk) with {stats.albumTracks} track(s), downloaded {stats.albumTracksOnDisk}.
+						{stats.albumsNotCounted > 0 && (
+							<>
+								<br />
+								{stats.albumsNotCounted} album(s) not counted yet: their track lists are remembered when the startup scan next loads them (complete albums only after "Re-check complete albums").
+							</>
+						)}
+						<br />
+						Counted from the download index (updated by every start and Re-index); no TIDAL requests.
+					</>
+				}
+				onClick={() => setStats(currentStats())}
+				children="Refresh"
 			/>
 			<LunaButtonSetting
 				title="Re-check complete albums"
@@ -490,6 +536,37 @@ export const Settings = () => {
 					}
 				}}
 				children="Find albums"
+			/>
+			<LunaButtonSetting
+				title="Find alternatives for unavailable tracks"
+				desc={
+					<>
+						Reads your playlists and favorite tracks, lists the ones TIDAL greys out in your country (withdrawn or limited by region) and looks for a streamable copy of each: the same recording (ISRC) on another release first, otherwise the same title and artist with a length within 2 s. One search per unavailable track, 1 s apart, stopping at the first 429. Nothing is changed in TIDAL; the list goes to {unavailableReportName}.csv at the library root.
+						{unavailableStatus && (
+							<>
+								<br />
+								{unavailableStatus}
+							</>
+						)}
+					</>
+				}
+				sx={{ whiteSpace: "nowrap", flexShrink: 0, minWidth: "max-content" }}
+				disabled={defaultPath === undefined || /…$/.test(unavailableStatus ?? "")}
+				onClick={async () => {
+					const root = settings.defaultPath;
+					if (root === undefined) return;
+					setUnavailableStatus("Starting…");
+					try {
+						const result = await findUnavailableTracks(root, setUnavailableStatus);
+						setUnavailableStatus(
+							`${result.unavailable} unavailable track(s) in your favorites and ${result.playlists} playlist(s); ${result.withAlternative} with a streamable alternative, ${result.alreadyOwned} of them already in your Collection or a playlist` +
+								(result.stoppedByRateLimit ? "; stopped: TIDAL answered 429, run again later." : `. Saved to ${unavailableReportName}.csv.`),
+						);
+					} catch (error) {
+						setUnavailableStatus(`Lookup failed: ${String(error)}`);
+					}
+				}}
+				children="Find alternatives"
 			/>
 			<FormatSetting
 				title="Always put in !Compilations"

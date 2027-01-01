@@ -141,3 +141,22 @@ assert.equal(partial.upc, undefined);
 const full = selectTidalTags({ isrc: "UK6821903082", upc: "1" }, { title: "Superstition", isrc: "UK6821903085", album: { title: "Live 8 (Live, July 2005)", upc: "5057805433163" } });
 assert.equal(full.isrc, "UK6821903085");
 assert.equal(full.upc, "5057805433163");
+// Partial in-app items (track 0, disc 0, empty URL, gain 0) never end up in the file; the full TIDAL item's values do.
+const zeros = { title: "Time to Send Someone Away", trackNumber: "0", discNumber: "0", comment: "", REPLAYGAIN_TRACK_GAIN: "0" };
+const fromPartial = selectTidalTags(zeros, { title: "Time to Send Someone Away", trackNumber: 0, volumeNumber: 0, url: "" });
+assert.equal(fromPartial.trackNumber, undefined);
+assert.equal(fromPartial.discNumber, undefined);
+assert.equal(fromPartial.REPLAYGAIN_TRACK_GAIN, undefined);
+const fromFull = selectTidalTags(zeros, {
+	title: "Time to Send Someone Away",
+	trackNumber: 7,
+	volumeNumber: 1,
+	url: "http://www.tidal.com/track/319116184",
+	replayGain: -6.2,
+	peak: 0.98,
+});
+assert.equal(fromFull.trackNumber, "7");
+assert.equal(fromFull.discNumber, "1");
+assert.equal(fromFull.comment, "http://www.tidal.com/track/319116184");
+assert.equal(fromFull.REPLAYGAIN_TRACK_GAIN, "-6.2");
+assert.equal(fromFull.REPLAYGAIN_TRACK_PEAK, "0.98");

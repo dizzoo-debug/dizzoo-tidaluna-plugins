@@ -19,6 +19,10 @@ export type TidalTagSource = {
 	brainzIsrcs?: readonly string[] | null;
 	releaseDate?: string | null;
 	streamStartDate?: string | null;
+	/** The tidal.com track URL, written as COMMENT: the id the library index reads back. */
+	url?: string | null;
+	replayGain?: number | null;
+	peak?: number | null;
 	album?: {
 		title?: string;
 		version?: string | null;
@@ -131,8 +135,16 @@ export const selectTidalTags = (enrichedTags: TagValues, item: TidalTagSource): 
 		// After the MusicBrainz check, which compares TIDAL's own title.
 		tags.title = addFeaturedArtists(title, item.featuredArtists);
 	}
-	if (item.trackNumber !== undefined) tags.trackNumber = String(item.trackNumber);
-	if (item.volumeNumber !== undefined) tags.discNumber = String(item.volumeNumber);
+	// Partial in-app items carry 0 and "" for these (files were saved as "00 - …" with no TIDAL link): only real values count.
+	if (item.trackNumber) tags.trackNumber = String(item.trackNumber);
+	else if (tags.trackNumber === "0") delete tags.trackNumber;
+	if (item.volumeNumber) tags.discNumber = String(item.volumeNumber);
+	else if (tags.discNumber === "0") delete tags.discNumber;
+	if (item.url) tags.comment = item.url;
+	if (typeof item.peak === "number" && item.peak > 0) {
+		tags.REPLAYGAIN_TRACK_PEAK = String(item.peak);
+		if (typeof item.replayGain === "number") tags.REPLAYGAIN_TRACK_GAIN = String(item.replayGain);
+	} else if (tags.REPLAYGAIN_TRACK_PEAK === undefined && tags.REPLAYGAIN_TRACK_GAIN === "0") delete tags.REPLAYGAIN_TRACK_GAIN;
 	if (artists.length > 0) tags.artist = artists;
 	if (album?.title) tags.album = formatTidalTitle(album.title, album.version);
 	if (albumArtists.length > 0) tags.albumArtist = albumArtists;

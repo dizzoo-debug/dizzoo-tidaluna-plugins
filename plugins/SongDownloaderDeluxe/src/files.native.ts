@@ -1,4 +1,4 @@
-import { access, appendFile, constants, copyFile, mkdir, readdir, readFile, rename, rmdir, stat, unlink, writeFile } from "fs/promises";
+import { access, appendFile, constants, copyFile, mkdir, readdir, readFile, rename, rmdir, stat, statfs, unlink, writeFile } from "fs/promises";
 import { basename, dirname, isAbsolute, join, relative } from "path";
 
 const resolvePath = (filePath: string | string[]) => (Array.isArray(filePath) ? join(...filePath) : filePath);
@@ -10,6 +10,12 @@ export const fileExists = async (filePath: string | string[]) => {
 	} catch {
 		return false;
 	}
+};
+
+/** Free bytes on the drive holding this folder. */
+export const freeDiskBytes = async (folder: string) => {
+	const { bavail, bsize } = await statfs(folder);
+	return Number(bavail) * Number(bsize);
 };
 
 export const audioFileExists = async (filePath: string | string[]) => {

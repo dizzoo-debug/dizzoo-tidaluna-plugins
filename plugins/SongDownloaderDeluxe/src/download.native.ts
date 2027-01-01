@@ -4,11 +4,12 @@ import { randomUUID } from "crypto";
 import { createWriteStream } from "fs";
 import { access, constants, link, mkdir, rm } from "fs/promises";
 import { dirname, join, parse } from "path";
-import { Readable } from "stream";
 import { pipeline } from "stream/promises";
 
 import type { PlaybackInfo, redux } from "@luna/lib";
 import { fetchMediaItemStream, type FetchProgress } from "@luna/lib.native";
+
+import { installPipeErrorGuard } from "./pipeGuard.native";
 
 type DownloadTags = {
 	tags: Record<string, string[] | string>;
@@ -26,31 +27,11 @@ const exists = (path: string) =>
 
 const resolvePath = (filePath: string | string[]) => (Array.isArray(filePath) ? join(...filePath) : filePath);
 
-// TidaLuna's FLAC tagger is connected with Readable.pipe(). Node does not forward
-// source errors through pipe() automatically. Forward them while our download is
-// active so a TIDAL 403 rejects the promise instead of crashing Electron's main process.
-const withPipeErrorForwarding = async <T>(run: () => Promise<T>): Promise<T> => {
-	const originalPipe = Readable.prototype.pipe;
-	Readable.prototype.pipe = function (this: Readable, destination: NodeJS.WritableStream, options?: { end?: boolean }) {
-		const source = this;
-		const result = originalPipe.call(source, destination, options);
-		const forwardError = (error: Error) => {
-			const destroyable = destination as unknown as { destroy?: (cause?: Error) => void };
-			if (typeof destroyable.destroy === "function") {
-				destroyable.destroy(error);
-			}
-		};
-		source.once("error", forwardError);
-		destination.once("close", () => source.off("error", forwardError));
-		return result;
-	} as typeof Readable.prototype.pipe;
+// A TIDAL 403 mid-download must fail the download, never crash TIDAL's main process.
+installPipeErrorGuard();
 
-	try {
-		return await run();
-	} finally {
-		Readable.prototype.pipe = originalPipe;
-	}
-};
+// One minute without a single byte from TIDAL counts as stuck (the user's choice, 2026-11-14).
+const stallMs = 60_000;
 
 const performDownload = async (
 	playbackInfo: PlaybackInfo,
@@ -71,11 +52,24 @@ const performDownload = async (
 	const progress: FetchProgress = { total: 0, downloaded: 0 };
 	progressByTrack.set(String(trackId), progress);
 
+	let watchdog: ReturnType<typeof setInterval> | undefined;
 	try {
-		await withPipeErrorForwarding(async () => {
-			const source = await fetchMediaItemStream(playbackInfo, { progress, tags });
-			await pipeline(source, createWriteStream(partialPath, { flags: "wx" }));
-		});
+		const stalled = () => new Error(`No data from TIDAL for ${stallMs / 1000} s; download stopped`);
+		let stallTimer: ReturnType<typeof setTimeout> | undefined;
+		const source = await Promise.race([
+			fetchMediaItemStream(playbackInfo, { progress, tags }),
+			new Promise<never>((_, reject) => (stallTimer = setTimeout(() => reject(stalled()), stallMs))),
+		]).finally(() => clearTimeout(stallTimer));
+		// A stream that stops sending without closing would hold the whole queue: a minute without a byte ends it.
+		let lastDownloaded = -1;
+		let lastProgressAt = Date.now();
+		watchdog = setInterval(() => {
+			if (progress.downloaded !== lastDownloaded) {
+				lastDownloaded = progress.downloaded ?? 0;
+				lastProgressAt = Date.now();
+			} else if (Date.now() - lastProgressAt >= stallMs) source.destroy(stalled());
+		}, 5000);
+		await pipeline(source, createWriteStream(partialPath, { flags: "wx" }));
 		// A hard link is atomic and refuses to overwrite an existing destination.
 		try {
 			await link(partialPath, finalPath);
@@ -88,6 +82,7 @@ const performDownload = async (
 		await rm(partialPath, { force: true }).catch(() => undefined);
 		throw error;
 	} finally {
+		clearInterval(watchdog);
 		progressByTrack.delete(String(trackId));
 	}
 };

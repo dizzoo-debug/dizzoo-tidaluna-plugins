@@ -132,6 +132,64 @@ export const clearCompleteAlbums = () => {
 export const completeAlbumCount = () => completeAlbums.size;
 
 /**
+ * Track ids of each Collection album, remembered whenever the plugin loads the album anyway (startup
+ * scan, newly favorited album), for the Collection statistics. Never fetched just for statistics.
+ */
+const albumTracksKey = "SongDownloaderDeluxeAlbumTracks";
+let albumTracks = (await storage.get<Record<string, string[]>>(albumTracksKey)) ?? {};
+export const rememberAlbumTracks = (albumId: redux.ItemId, trackIds: redux.ItemId[]) => {
+	const ids = trackIds.map(String);
+	const known = albumTracks[String(albumId)];
+	if (known !== undefined && known.length === ids.length && known.every((id, i) => id === ids[i])) return saveQueue;
+	albumTracks = { ...albumTracks, [String(albumId)]: ids };
+	const snapshot = albumTracks;
+	return queueIndexSave(async () => {
+		await storage.set(albumTracksKey, snapshot);
+	});
+};
+export const knownAlbumTracks = (albumId: redux.ItemId) => albumTracks[String(albumId)];
+
+export type CollectionStats = {
+	favoriteTracks: number;
+	favoriteTracksOnDisk: number;
+	albums: number;
+	albumsComplete: number;
+	/** Albums whose track list the plugin has not seen yet: their tracks are not in the totals. */
+	albumsNotCounted: number;
+	albumTracks: number;
+	albumTracksOnDisk: number;
+	/** Favorite tracks and album tracks together, each track once. */
+	allTracks: number;
+	allTracksOnDisk: number;
+};
+
+/** From the favorites list, the remembered album track lists and the download index: no TIDAL requests. */
+export const collectionStats = (favoriteTrackIds: redux.ItemId[], favoriteAlbumIds: redux.ItemId[]): CollectionStats => {
+	const onDisk = (id: string) => downloadIndex[id] !== undefined;
+	const favorites = new Set(favoriteTrackIds.map(String));
+	const fromAlbums = new Set<string>();
+	let albumsNotCounted = 0;
+	for (const albumId of favoriteAlbumIds) {
+		const ids = albumTracks[String(albumId)];
+		if (ids === undefined) albumsNotCounted++;
+		else for (const id of ids) fromAlbums.add(id);
+	}
+	const all = new Set([...favorites, ...fromAlbums]);
+	const count = (ids: Set<string>) => [...ids].filter(onDisk).length;
+	return {
+		favoriteTracks: favorites.size,
+		favoriteTracksOnDisk: count(favorites),
+		albums: favoriteAlbumIds.length,
+		albumsComplete: favoriteAlbumIds.filter((albumId) => completeAlbums.has(String(albumId))).length,
+		albumsNotCounted,
+		albumTracks: fromAlbums.size,
+		albumTracksOnDisk: count(fromAlbums),
+		allTracks: all.size,
+		allTracksOnDisk: count(all),
+	};
+};
+
+/**
  * Favorite tracks TIDAL could not load (removed from TIDAL, region-locked). With "Look again for
  * tracks TIDAL could not find" off, the startup scan skips them without asking TIDAL.
  */
@@ -158,3 +216,4 @@ export const clearUnavailableTracks = () => {
 	return saveUnavailable();
 };
 export const unavailableTrackCount = () => unavailableTracks.size;
+export const unavailableTrackIds = () => [...unavailableTracks];
